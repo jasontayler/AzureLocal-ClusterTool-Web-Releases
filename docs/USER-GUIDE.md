@@ -306,14 +306,53 @@ bottom of the flyout:
 
 | Button | What it does |
 | --- | --- |
-| **RDP** | Downloads a pre-filled `.rdp` file for `mstsc.exe`. Windows auto-opens it - click **Connect** in the RDP dialog. Connects to the VM by **name**. |
-| **🖥 VMConnect** | Downloads a small `.bat` file. **Double-click** it to open the Hyper-V VM console (requires Hyper-V management tools and `vmconnect.exe`). Unlike RDP, VMConnect gives you a direct console session. |
+| **RDP to VM** | Downloads a pre-filled `.rdp` file for `mstsc.exe`. Windows auto-opens it - click **Connect** in the RDP dialog. The target is the guest **FQDN** reported by Hyper-V data exchange (VM must be running with the *Data Exchange* integration service). If unavailable it falls back to the guest/VM name plus the cluster DNS suffix, then the guest IPv4 address, then the VM name. The tooltip and hint under the buttons show the exact address and where it came from. |
+| **VM Console (RDP)** | Downloads an `.rdp` file that opens the VM **console** (like VMConnect) through the Hyper-V host's FQDN on TCP 2179. No Hyper-V tools are needed on your PC. Requires port 2179 reachable on the host and Hyper-V administrator rights; shown once the VM details have loaded. Sign in with your Hyper-V host credentials. Send Ctrl+Alt+Delete to the VM with **Ctrl+Alt+End**. |
+| **VMConnect** | Downloads a `.ps1` script. Run it in PowerShell to open the Hyper-V VM console (requires Hyper-V management tools and `vmconnect.exe`). It now uses the host FQDN, so it no longer depends on resolving the short node name. |
 
-> **Why double-click for VMConnect?** Browsers can auto-open `.rdp` files
+**DNS suffix:** the suffix appended to bare VM and node names is taken from the cluster's
+**DNS Suffix** field (Admin > Clusters). When blank, the suffix of the cluster **Address** is used
+(none when the address is an IP).
+
+> **Why a script for VMConnect?** Browsers can auto-open `.rdp` files
 > because Windows has a built-in file association for them. `vmconnect.exe`
 > has no equivalent, so Windows cannot launch it directly from a browser
-> download. Double-clicking the saved `.bat` is the closest one-click
-> experience available without a custom registry URI handler.
+> download. **VM Console (RDP)** is the one-click alternative.
+
+### Boot from network or ISO (redeploy a VM)
+
+For **Generation 2** VMs, the expanded VM row has **Boot from network** and **Boot from ISO**
+buttons (shown to users with VM *Configure* permission). They set the VM's first UEFI boot device,
+for example to PXE-boot or reinstall a VM.
+
+- The change can be made while the VM is **running**; the new boot device is used the next time the VM
+  boots. For a running VM the dialog's *After applying* choice is *Do nothing* (takes effect at the next
+  restart), *Restart the VM now* (graceful, via the guest) or *Force restart now* (hard power-cycle,
+  unsaved work is lost). For a VM that is off, tick *Start the VM afterwards*.
+- **Boot from network** makes the chosen network adapter the first boot device.
+- **Boot from ISO** mounts an ISO in the VM's DVD drive (one is added if missing) and makes it the first
+  boot device. The ISO path is a path **on the Hyper-V host running the VM**, not on your PC, and must be
+  a **local** path (for example a Cluster Shared Volume such as `C:\ClusterStorage\Volume1\ISO\x.iso`, or
+  `D:\LocalApp\ISO\x.iso`). UNC/SMB paths are not allowed. Use a CSV folder for clustered VMs so every
+  node can read the ISO. The dialog lists the `.iso` files found directly in the allowed folders and also
+  accepts a path typed under them.
+- An administrator sets the allowed folders in **Admin > Settings > General > Cluster Management >
+  VM ISO Library Folders** (semicolon-separated, e.g. `C:\ClusterStorage\Volume1\ISO;D:\LocalApp\ISO`).
+  Only `.iso` files inside those folders can be mounted. Leave blank to disable Boot from ISO.
+- The boot order is **not** reverted automatically; UEFI manages boot entries after the guest installs.
+  Use *Eject* in the Boot from ISO dialog to remove the media afterwards.
+- Windows installer ISOs show *Press any key to boot from DVD* on the console. Linux ISOs may need the
+  matching Secure Boot template. Generation 1 VMs are not supported.
+- Audit actions: `BootFromNetwork`, `BootFromIso`, `EjectIso`, `SetBootOrder`. The REST equivalents are
+  `GET /api/v1/ops/clusters/{name}/vms/{vmName}/boot` and
+  `POST .../vms/{vmName}/boot/network|iso|order|eject` (see the API guide).
+
+**Boot order:** the **Boot order** button lists the VM's UEFI boot entries (for example *Windows Boot
+Manager*, *Network Adapter*, *SCSI Disk*) in the order they boot. Use the arrows (or *move to top*) to
+reorder, for instance to put **Windows Boot Manager** first again after a PXE or ISO install, then
+**Apply**. This works on a running VM too (use *After applying* to restart it now, or leave it to take
+effect at the next restart). If the order
+was changed by someone else between loading and applying, the change is refused and you reload.
 
 ---
 
@@ -446,7 +485,7 @@ and combined State/DrainStatus.
 
 The **Connect** column shows an **RDP** button for each node. Clicking it
 downloads a pre-filled `.rdp` file that opens a Remote Desktop connection to
-the node. Windows auto-launches `mstsc.exe` on download - click **Connect** in
+the node (node short name plus the cluster DNS suffix). Windows auto-launches `mstsc.exe` on download - click **Connect** in
 the RDP prompt.
 
 ### Process Insights (opt-in)
@@ -1467,6 +1506,73 @@ Subscription or resource group scope:
 If your organisation separates read and write access, configure the optional
 **Action SPN** in `Admin → Settings → Azure ARM Authentication (Action SPN)`.
 See the FAQ for full details.
+
+### Per-subscription identities (optional)
+
+By default one global SPN is used for every subscription. To give each
+subscription (or customer) its **own** service principal, so no SPN can see
+another subscription:
+
+1. In Entra, create one app registration (SPN) per subscription (or per
+   read/action split) and assign it roles **only on that subscription**.
+2. Open `Admin > Azure Identities` and create an **identity profile** for each
+   SPN (name, tenant ID, client ID, client secret). Secrets are encrypted and
+   are never shown again; leave the secret blank when editing to keep it.
+3. Add a **subscription mapping** for each subscription: choose the tenant,
+   enter the subscription ID, pick the **read** profile and, optionally, an
+   **action** profile. Without an action profile, all write operations on that
+   subscription are denied.
+4. Click **Test** on each mapping. It acquires a real token for the read (and
+   action) identity and reports the profile used or the Entra error.
+5. Only when every subscription you use is mapped and tested, set
+   `Admin > Settings > Azure & ARM > Azure Identity Routing > Identity Routing Mode`
+   to `Strict`.
+
+In **Strict** mode every Azure call (ARM, Resource Graph, Log Analytics) uses
+the identity mapped to the target subscription. A subscription with no usable
+mapping is denied; the global SPN, OBO and the read identity are never used as
+a fallback. Setting the mode back to `Off` restores the previous behaviour
+immediately.
+
+> **Strict mode limitations:** live Kubernetes data on the AKS pages (pods,
+> nodes, workload actions) is unavailable because it still depends on the global
+> SPN. AKS inventory from Azure is unaffected. SIEM and alert-sender credentials
+> are configured separately and are not part of this feature.
+
+**Before Strict can be enabled:** `Admin > Azure Identities` shows a readiness
+table listing every subscription your enabled clusters depend on (the cluster
+resource, and the Insights workspace or DCR if they live in another
+subscription). Enabling Strict in Settings is refused until each one has a
+mapping with an enabled read profile. A cluster whose Azure subscription has not
+been discovered yet is listed as "not yet checked"; map it once the poller has
+found it. The same page lists recent Strict-mode denials (subscription, request
+and reason) so a missing mapping or a wrong secret is visible even where a page
+hides the error. The mode is re-read from the database every few seconds, so
+both IIS app pools follow a change without a recycle.
+
+#### Permissions to grant each identity (preview guidance - not yet validated)
+
+Grant each service principal permissions **only on its own subscription** (or
+the resource groups holding the clusters). This is a starting point taken from
+the code review in `docs/Azure-Identity-RBAC-Inventory.md`; confirm with the
+Test button and the clusters you actually have, and report anything that needs
+more or less.
+
+| Identity | Feature | Grant (scope: subscription or the cluster resource groups) |
+| --- | --- | --- |
+| **Read** | Cluster, Arc machines/extensions, gateways, resource bridge, logical networks, custom locations, security settings, update summaries and runs, AKS inventory, topology (Resource Graph) | Built-in **Reader**. Covers `Microsoft.AzureStackHCI/Clusters/Read`, `Microsoft.HybridCompute/machines/read` and `.../extensions/read`, `Microsoft.ResourceConnector/appliances/read`, `Microsoft.KubernetesConfiguration/*/read` and the other read operations listed in the inventory. |
+| **Read** | Extension version catalog | The data action `Microsoft.HybridCompute/locations/publishers/extensionTypes/versions/read`, which Reader does not include (add it to a small custom role). Without it the upgrade-available column is empty. |
+| **Read** | Insights (health summary and faults) | On the workspace's subscription: **Log Analytics Reader** on the workspace (`Microsoft.OperationalInsights/workspaces/query/read`), and Reader on the data collection rules and associations used for discovery. If the workspace is in a different subscription, that subscription needs its own mapping and read identity. |
+| **Action** (optional) | Upgrade Arc machine extensions | `Microsoft.HybridCompute/machines/UpgradeExtensions/action` (built-in **Azure Connected Machine Resource Manager**). |
+| **Action** (optional) | Upgrade cluster extensions | `Microsoft.AzureStackHCI/Clusters/ArcSettings/Extensions/Upgrade/Action` (built-in **Azure Stack HCI Administrator**). |
+| **Action** (optional) | Flux force sync, suspend and resume | `Microsoft.KubernetesConfiguration/fluxConfigurations/write`. |
+
+The action identity does not need Reader. A subscription with no action profile
+denies every write operation, which is the safest default for a read-only test.
+Not covered by these identities: cluster/host access (WinRM, uses the gMSA or
+Key Vault credential), SIEM and alert senders, and Key Vault. Live AKS
+Kubernetes access (and its Azure RBAC data actions) is unavailable in Strict
+mode, so no Kubernetes roles are needed for it yet.
 
 ### Update Check
 
@@ -2677,10 +2783,10 @@ Lists every configured alert rule. Click **+ New Rule** to create one, or the **
 | --- | --- |
 | **Name** | Display name shown in the history table and in email/Teams notifications |
 | **Cluster** | Cluster this rule applies to, or `*` to apply to all clusters |
-| **Rule Type** | One of the four types — see below |
+| **Rule Type** | One of the available rule types — see below |
 | **Severity** | `Critical` (red) or `Warning` (orange). Reflected in notification
               colour. |
-| **Threshold** | Minimum fault count before firing (ClusterHealthFault only; ignored for other types) |
+| **Threshold** | Type-specific. For most rules: minimum count. For **Node RDP Enabled Too Long**: maximum allowed enabled hours before firing. |
 | **Cooldown (mins)** | Minimum minutes between repeated notifications for
                       the same rule and cluster. Prevents alert floods.
                       **Acknowledging an alert resets the cooldown**. The next
@@ -2731,6 +2837,19 @@ Lists every configured alert rule. Click **+ New Rule** to create one, or the **
                             shutdown or planned maintenance. Required space per VM
                             is its current memory usage (or Maximum/Startup when
                             not running) plus a 10% overhead estimate. |
+| **Node RDP Enabled** | One or more nodes currently have Remote Desktop
+                      enabled. The background collector reads the real RDP
+                      setting from every node (about every 10 minutes), so RDP
+                      switched on outside this app (console, GPO, scripts) is
+                      detected too. Alert text names who enabled it when it was
+                      done through this app (Nodes page, API or MCP) and says
+                      "outside this app" otherwise. |
+| **Node RDP Enabled Too Long** | A node has had RDP enabled longer than the
+                               configured threshold in hours (default 4),
+                               measured from when it was enabled through this app
+                               or, for out-of-band changes, from when the
+                               collector first saw it enabled. Use this to
+                               enforce temporary-only RDP access. |
 
 > **Unclustered VM grace:** The Unclustered VMs rule uses a global grace timer
 > from `Admin -> Settings -> Cluster Management -> Unclustered VM Grace

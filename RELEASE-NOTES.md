@@ -3,6 +3,17 @@
 This file is the source for published GitHub Release bodies.
 Each release body is generated from exactly one matching section (latest-only, non-cumulative).
 
+## v1.1.0-preview - 2026-12-31
+
+### Highlights
+- Added Boot from network (PXE), Boot from ISO and a boot order editor for Generation 2 VMs, from the VM page and the API, so a VM can be redeployed without opening Hyper-V Manager. ISOs must be local to the Hyper-V host (for example a Cluster Shared Volume) and inside folders an administrator allows under Admin > Settings; every change is audited.
+- RDP and VMConnect from the VM and Node pages now use fully qualified names: RDP to VM targets the guest FQDN reported by Hyper-V, with fallbacks to a cluster DNS suffix, guest IP and VM name. New optional DNS Suffix setting per cluster (Admin > Clusters).
+- Added VM Console (RDP): opens a VM's console through the Hyper-V host on TCP 2179 with no Hyper-V tools needed on the client (Ctrl+Alt+End sends Ctrl+Alt+Delete).
+- Added optional per-subscription Azure identities (Admin > Azure Identities): map each subscription to its own read service principal and an optional, narrower action service principal, with encrypted write-only secrets, audited changes and a per-mapping Test button.
+- Added an Identity Routing Mode setting (Off by default). In Strict mode every Azure Resource Manager, Resource Graph and Log Analytics call uses only the identity mapped to its subscription and is denied if none exists; there is no fallback to the global service principal. Live AKS Kubernetes data is unavailable in Strict mode.
+- Added Strict-mode safeguards: a readiness table of the subscriptions your clusters depend on (Strict cannot be enabled until each is mapped), a recent-denials panel, and a mode setting that both IIS app pools pick up within seconds.
+- Patched two vulnerable transitive dependencies (Microsoft.Bcl.Cryptography, YamlDotNet). Rebuild and redeploy to apply.
+
 ## v1.0.1-preview - 2026-10-30
 
 ### New — MCP endpoint (Private Preview)

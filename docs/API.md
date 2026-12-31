@@ -1275,6 +1275,7 @@ connectivity failure returns `502` with a short `detail`). List responses are bo
 | `GET storage/health-settings` | live | Health Service volume capacity thresholds (defaults 80% / 90%), minimum free memory (default 10%), auto-pool setting and every active override, plus advisories when a value is unsafe or would already raise faults on current volumes |
 | `GET storage/health-settings/evaluate?volumeWarning=&volumeCritical=&memoryPercent=` | live | dry run: verdict (`ok`, `ok_with_notes`, `needs_acknowledgement`, `blocked`, `invalid`), warnings and the changes a write would make; omit all values to judge the current settings |
 | `GET vms/{vmName}/detail`, `performance/vms`, `performance/nodes?timeFrame=`, `performance/volumes?timeFrame=`, `vm-storage-alignment` | live | VM detail and performance |
+| `GET vms/{vmName}/boot` | live | Generation 2 boot order, network adapters, mounted ISO, and the allowed ISO library folders |
 | `GET services`, `security/features`, `security/wdac`, `security/bitlocker`, `affinity-rules`, `virtual-switches` | live | node services, security posture, rules, switches |
 | `GET roles/{roleName}/resources` | live | resources inside a cluster role |
 | `GET /api/v1/ops/fleet/summary` | database | health of every registered cluster |
@@ -1287,9 +1288,539 @@ Actions (all audited, one at a time per resource, admin key or an RBAC-scoped ke
 |---|---|
 | `POST vms/{vmName}/move?targetNode={node}` | Live migration. The VM must be running and clustered, and the target node must be `Up` and different from the current host (`409` otherwise). The response includes `fromHost`, `targetHost`, the observed `host` and `converged`. Needs the `Migrate` operation on the VM. |
 | `POST roles/{roleName}/resources/{resourceName}/start` | Starts one resource in a role. Already-online is a no-op; resources in a `*Pending` state return `409`. Needs the `Start` operation on the role. |
+| `POST vms/{vmName}/boot/network?adapter=&startAfter=&restart=` | Makes a network adapter (default: the first) the first boot device for PXE. Generation 2 only (`409` for Generation 1). Works on a running VM: the change is used at its next boot and the response has `restartPending: true`. `restart=graceful` restarts a running VM afterwards (`Restart-VM`), `restart=force` hard power-cycles it, `restart=none` (default) does nothing; any other value returns `400`. `startAfter=true` starts a VM that is `Off`. Needs the `Configure` operation on the VM. |
+| `POST vms/{vmName}/boot/iso?isoPath=&startAfter=&restart=` | Mounts an ISO and makes it the first boot device. `isoPath` must be a local absolute path (for example `C:\ClusterStorage\Volume1\ISO\x.iso`) under a folder allowed by the **VM ISO Library Folders** setting; anything else (UNC, traversal, non-`.iso`, outside the allow-list, or no folders configured) returns `400`. Same state and generation rules as `boot/network`. Needs the `Configure` operation on the VM. |
+| `POST vms/{vmName}/boot/order?order=&startAfter=&restart=` | Sets the full firmware boot order, for example to put Windows Boot Manager first again. `order` is a comma-separated permutation of the entry `index` values from `GET vms/{vmName}/boot` (the first boots first), e.g. `order=1,0,2`; anything that is not every index exactly once returns `400`. The change is refused if the boot order changed since it was read. Same state and generation rules as `boot/network`. Needs the `Configure` operation on the VM. |
+| `POST vms/{vmName}/boot/eject` | Ejects the media from the VM's DVD drives. Needs the `Configure` operation on the VM. |
 | `POST nodes/{nodeName}/services/{serviceName}/restart` | Restarts one of the monitored HCI agent services (`wssdagent`, `mochostagent`, `ArcProxy`, `ExtensionService`, `GCArcService`, `himds`, `LcmController`) on a node that is `Up`. Any other service name returns `400`. Needs the `Start` and `Stop` operations on Services. |
 | `POST arc/sync` | Queues `Sync-AzureStackHCI`; Azure processes it asynchronously. **Admin** key only. |
 | `POST storage/health-settings?volumeWarning=&volumeCritical=&memoryPercent=&acknowledgeRisk=` | Changes the Health Service volume capacity thresholds and/or minimum free memory percent. Only these three settings can be changed (never an arbitrary setting name). Values are validated (`400`); values far from the defaults (volume warning below 70 or above 90, critical below 80 or above 95, memory below 5 or above 20, or a volume that would immediately fault) return `409` with the warnings and are **not applied** unless `acknowledgeRisk=true`; extreme values (volume warning below 50, critical below 60, memory below 1 or above 30) return `422` and are refused even with `acknowledgeRisk`. Refusals are audited. Applied changes are verified, a failure part-way rolls back earlier changes, and the audit entry records the previous values. The change takes effect only after the `SDDC Management` role is restarted (`restartRequired: true`). Admin key or the `Configure` operation on Storage. |
+
+---
+
+## Focused MVP Contract (ARC + Solution Updates + Cluster Events + Performance + Remote Logs)
+
+This section defines the exact contract for a narrowed, high-value MVP scope.
+It is intentionally limited to five areas:
+
+- ARC status and inventory
+- Solution Updates
+- Cluster Events
+- Performance
+- Remote log tails (predefined sources only)
+
+All endpoints below use the same authentication and rate-limit model documented above.
+Primary route is versioned (`/api/v1/ops/...`) with the existing unversioned alias
+(`api/ops/...`) retained for compatibility.
+
+### Design rules for this MVP
+
+- Prefer snapshot-backed reads when available (`isLive: false`).
+- Use live reads only where freshness is required (`isLive: true`).
+- Keep responses bounded with `limit` and explicit `total`/`returned`/`truncated`.
+- Keep all tools read-only in this phase.
+
+---
+
+### 1) ARC contracts
+
+#### 1.1 `GET /api/v1/ops/clusters/{name}/arc/summary`
+
+Returns normalized ARC posture for agent reasoning.
+
+**Response** `200 OK`
+
+```json
+{
+  "cluster": "AZ-NUC-CL01",
+  "collectedAt": "2026-11-06T12:20:00Z",
+  "isLive": false,
+  "isStale": false,
+  "registration": {
+    "state": "Registered",
+    "detail": "Registered"
+  },
+  "connection": {
+    "state": "Connected",
+    "detail": "Connected"
+  },
+  "arcBridge": {
+    "state": "Healthy",
+    "detail": "Connected",
+    "resourceId": "/subscriptions/.../providers/Microsoft.ResourceConnector/appliances/arcbridge01"
+  },
+  "machines": {
+    "total": 8,
+    "connected": 8,
+    "disconnected": 0,
+    "error": 0,
+    "unknown": 0
+  }
+}
+```
+
+**State normalization**
+
+- `registration.state`: `Registered` | `Unregistered` | `Unknown`
+- `connection.state`: `Connected` | `Disconnected` | `Unknown`
+- `arcBridge.state`: `Healthy` | `Degraded` | `Failed` | `Unknown`
+
+#### 1.2 `GET /api/v1/ops/clusters/{name}/arc/machines?limit=100`
+
+Returns ARC machine inventory for the cluster.
+
+**Query params**
+
+- `limit` integer, `1-500`, default `100`
+
+**Response** `200 OK`
+
+```json
+{
+  "cluster": "AZ-NUC-CL01",
+  "collectedAt": "2026-11-06T12:20:00Z",
+  "isLive": false,
+  "isStale": false,
+  "total": 8,
+  "returned": 8,
+  "truncated": false,
+  "items": [
+    {
+      "name": "AZ-NODE-01",
+      "status": "Connected",
+      "osName": "Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "resourceId": "/subscriptions/.../providers/Microsoft.HybridCompute/machines/AZ-NODE-01",
+      "lastStatusChangeUtc": "2026-11-06T11:58:12Z"
+    }
+  ]
+}
+```
+
+#### 1.3 `GET /api/v1/ops/clusters/{name}/arc/machines/{machineName}`
+
+Returns one ARC machine detail object.
+
+**Response** `200 OK` or `404 Not Found`
+
+---
+
+### 2) Solution Updates contracts
+
+#### 2.1 `GET /api/v1/ops/clusters/{name}/updates/readiness`
+
+Live update readiness and blockers.
+
+#### 2.2 `GET /api/v1/ops/clusters/{name}/updates?limit=100`
+
+Snapshot list of available updates.
+
+#### 2.3 `GET /api/v1/ops/clusters/{name}/updates/runs?limit=25`
+
+Live update run history.
+
+#### 2.4 `GET /api/v1/ops/clusters/{name}/updates/runs/{runId}`
+
+Returns a single update run with normalized status and key timestamps.
+
+**Response** `200 OK`
+
+```json
+{
+  "cluster": "AZ-NUC-CL01",
+  "runId": "4b16f3af-56b5-4f64-8f62-7e8f3c6b4d34",
+  "state": "InProgress",
+  "progressPercent": 42,
+  "startedAtUtc": "2026-11-06T12:01:03Z",
+  "endedAtUtc": null,
+  "targetVersion": "2509.1",
+  "currentStep": "ValidateCluster",
+  "detail": "Validation checks running"
+}
+```
+
+#### 2.5 `GET /api/v1/ops/clusters/{name}/updates/precheck?limit=100`
+
+Runs update precheck and returns check results.
+
+---
+
+### 3) Cluster Events contracts
+
+#### 3.1 `GET /api/v1/ops/clusters/{name}/events?max=25&level=Errors`
+
+Live event stream from cluster nodes.
+
+**Query params**
+
+- `max` integer `1-100`, default `25`
+- `level` one of `Critical`, `Error`, `Warning`, `Information`, `Errors`, `All`
+
+#### 3.2 `GET /api/v1/ops/clusters/{name}/events/summary?hours=24&level=Errors&maxGroups=20`
+
+Aggregated event summary for rapid triage.
+
+**Response** `200 OK`
+
+```json
+{
+  "cluster": "AZ-NUC-CL01",
+  "windowHours": 24,
+  "level": "Errors",
+  "totalEvents": 163,
+  "groups": [
+    {
+      "key": "Microsoft-Windows-FailoverClustering/1135",
+      "count": 41,
+      "latestUtc": "2026-11-06T11:52:02Z",
+      "sampleMessage": "Cluster node AZ-NODE-02 was removed from the active cluster membership."
+    }
+  ]
+}
+```
+
+Grouping key format: `Provider/EventId`.
+
+#### 3.3 `GET /api/v1/ops/ps-calls?cluster={name}&limit=50&outcome=Failed`
+
+Correlation aid for operation failures.
+
+---
+
+### 4) Performance contracts
+
+#### 4.1 `GET /api/v1/ops/clusters/{name}/performance/nodes?timeFrame=MostRecent&limit=100`
+
+Live node CPU and memory metrics.
+
+#### 4.2 `GET /api/v1/ops/clusters/{name}/performance/vms?vmNames=VM01,VM02&limit=100`
+
+Live VM CPU/memory/IO metrics.
+
+#### 4.3 `GET /api/v1/ops/clusters/{name}/performance/volumes?timeFrame=MostRecent&limit=100`
+
+Live volume IOPS/throughput/latency.
+
+#### 4.4 `GET /api/v1/ops/clusters/{name}/performance/hotspots?timeFrame=MostRecent&top=10`
+
+Derived hotspot summary across nodes, VMs, and volumes for quick diagnosis.
+
+**Response** `200 OK`
+
+```json
+{
+  "cluster": "AZ-NUC-CL01",
+  "timeFrame": "MostRecent",
+  "top": 10,
+  "nodes": [
+    { "name": "AZ-NODE-02", "cpuPercent": 92, "memoryPressurePercent": 88 }
+  ],
+  "vms": [
+    { "name": "SQL-01", "cpuPercent": 95, "memoryAssignedMb": 32768 }
+  ],
+  "volumes": [
+    { "name": "CSV01", "latencyMs": 36.1, "iops": 12400, "throughputMBps": 885 }
+  ]
+}
+```
+
+---
+
+### 5) Remote log contracts (predefined sources only)
+
+#### 5.1 `GET /api/v1/ops/clusters/{name}/logs/sources`
+
+Returns the allowlisted remote log sources that can be queried from MCP/API.
+This endpoint intentionally avoids custom remote paths.
+
+**Response** `200 OK`
+
+```json
+{
+  "cluster": "AZ-NUC-CL01",
+  "collectedAt": "2026-11-07T11:40:00Z",
+  "isLive": false,
+  "isStale": false,
+  "total": 12,
+  "returned": 12,
+  "truncated": false,
+  "items": [
+    {
+      "key": "cluster",
+      "name": "Failover Cluster",
+      "description": "Cluster service operational log",
+      "path": "C:/Windows/System32/winevt/Logs",
+      "pattern": "*FailoverClustering*.evtx",
+      "defaultTailLines": 50
+    }
+  ]
+}
+```
+
+#### 5.2 `GET /api/v1/ops/clusters/{name}/logs/tail?sourceKey=cluster&tailLines=50&nodeName=AZ-NODE-01`
+
+Returns a bounded text tail from one predefined source.
+
+**Query params**
+
+- `sourceKey` required, one of the keys returned by `/logs/sources`
+- `tailLines` optional, clamped `1-500`, default `50`
+- `nodeName` optional; when provided it must be an existing cluster node
+
+**Response** `200 OK`
+
+```json
+{
+  "cluster": "AZ-NUC-CL01",
+  "collectedAt": "2026-11-07T11:40:10Z",
+  "isLive": true,
+  "isStale": false,
+  "data": {
+    "sourceKey": "cluster",
+    "sourceName": "Failover Cluster",
+    "sourceDescription": "Cluster service operational log",
+    "configuredPath": "C:/Windows/System32/winevt/Logs",
+    "pattern": "*FailoverClustering*.evtx",
+    "resolvedPath": "C:/Windows/System32/winevt/Logs",
+    "nodeName": "AZ-NODE-01",
+    "tailLines": 50,
+    "returnedLines": 50,
+    "truncatedByContentLimit": false,
+    "content": "...log text..."
+  }
+}
+```
+
+---
+
+### MCP tool contracts (scoped MVP)
+
+All tools are read-only in this MVP slice.
+
+| Tool name | Endpoint mapping | Required args | Optional args |
+|---|---|---|---|
+| `get_arc_summary` | `GET clusters/{name}/arc/summary` | `clusterName` | - |
+| `list_arc_machines` | `GET clusters/{name}/arc/machines` | `clusterName` | `limit` |
+| `get_arc_machine` | `GET clusters/{name}/arc/machines/{machineName}` | `clusterName`, `machineName` | - |
+| `get_update_readiness` | `GET clusters/{name}/updates/readiness` | `clusterName` | - |
+| `list_solution_updates` | `GET clusters/{name}/updates` | `clusterName` | `limit` |
+| `list_update_runs` | `GET clusters/{name}/updates/runs` | `clusterName` | `limit` |
+| `get_update_run` | `GET clusters/{name}/updates/runs/{runId}` | `clusterName`, `runId` | - |
+| `run_update_health_precheck` | `GET clusters/{name}/updates/precheck` | `clusterName` | `limit` |
+| `list_cluster_events` | `GET clusters/{name}/events` | `clusterName` | `max`, `level` |
+| `get_cluster_event_summary` | `GET clusters/{name}/events/summary` | `clusterName` | `hours`, `level`, `maxGroups` |
+| `list_remote_log_sources` | `GET clusters/{name}/logs/sources` | `clusterName` | - |
+| `get_remote_log_tail` | `GET clusters/{name}/logs/tail` | `clusterName`, `sourceKey` | `nodeName`, `tailLines` |
+| `get_recent_ps_calls` | `GET /ps-calls` | - | `clusterName`, `limit`, `outcome` |
+| `get_node_performance` | `GET clusters/{name}/performance/nodes` | `clusterName` | `timeFrame`, `limit` |
+| `get_vm_performance` | `GET clusters/{name}/performance/vms` | `clusterName` | `vmNames`, `limit` |
+| `get_volume_performance` | `GET clusters/{name}/performance/volumes` | `clusterName` | `timeFrame`, `limit` |
+| `get_performance_hotspots` | `GET clusters/{name}/performance/hotspots` | `clusterName` | `timeFrame`, `top` |
+
+#### MCP input schema details
+
+- `clusterName`: string, exact registered cluster name
+- `machineName`: string, exact ARC machine name
+- `runId`: string, update run identifier
+- `limit`: integer `1-500`, default `100` (or tool-specific default)
+- `max`: integer `1-100`, default `25`
+- `hours`: integer `1-2160`, default `24`
+- `maxGroups`: integer `1-100`, default `20`
+- `top`: integer `1-50`, default `10`
+- `sourceKey`: string, must match a predefined key from `GET clusters/{name}/logs/sources`
+- `tailLines`: integer `1-500`, default `50`
+- `nodeName`: string, optional, must match an existing cluster node when provided
+- `timeFrame`: `MostRecent` | `LastHour` | `LastDay` | `LastWeek` | `LastMonth` | `LastYear`
+- `level`: `Critical` | `Error` | `Warning` | `Information` | `Errors` | `All`
+- `outcome`: `Succeeded` | `Failed` | `Cancelled` (omit for all)
+
+#### Error contracts for the six new tools (compact)
+
+MCP returns tool failures as `isError: true` on HTTP 200. For these tools, treat invalid input as 400-style and missing resources as 404-style.
+
+| Tool | 400-style example | 404-style example |
+|---|---|---|
+| `get_arc_summary` | Missing required `clusterName` argument | `{"error":"Cluster 'NOPE' not found."}` |
+| `list_arc_machines` | Missing required `clusterName` argument | `{"error":"Arc information for cluster 'NOPE' is not available yet."}` |
+| `get_arc_machine` | Missing required `machineName` argument (or empty machine name) | `{"error":"Arc machine 'node-x' not found for cluster 'CL01'."}` |
+| `get_update_run` | Missing required `runId` argument (or empty run id) | `{"error":"Update run 'run-x' was not found in cluster 'CL01'."}` |
+| `get_cluster_event_summary` | `{"error":"Unknown level 'Bogus'. Use one of: ..."}` | `{"error":"Cluster 'NOPE' not found."}` |
+| `get_performance_hotspots` | `{"error":"Unknown timeFrame 'Forever'. Use one of: ..."}` | `{"error":"Cluster 'NOPE' not found."}` |
+
+Notes:
+- MCP argument-validation failures (for required fields like `clusterName`, `machineName`, `runId`) are surfaced by the tool layer before controller execution.
+- Endpoint validation failures (for example invalid `level` or `timeFrame`) come from controller `BadRequest` responses and are surfaced as MCP tool errors.
+
+#### Error contracts for the two remote log tools
+
+| Tool | 400-style example | 404-style example |
+|---|---|---|
+| `list_remote_log_sources` | Missing required `clusterName` argument | `{"error":"Cluster 'NOPE' not found."}` |
+| `get_remote_log_tail` | `{"error":"sourceKey is required."}` or `{"error":"Unknown sourceKey 'x'. Allowed keys: ..."}` | `{"error":"Node 'NOPE' not found in cluster 'CL01'."}` or `{"error":"Cluster 'NOPE' not found."}` |
+
+#### MCP profile recommendation for this scoped MVP
+
+- Add new group: `focused-ops` for the 15 tools above.
+- Map a dedicated API key profile to `focused-ops` during pilot.
+- Keep all mutating tools outside this profile.
+
+---
+
+### Implementation notes
+
+- Existing endpoints already cover part of this contract:
+  - `updates/readiness`, `updates`, `updates/runs`, `updates/precheck`
+  - `events`
+  - `performance/nodes`, `performance/vms`, `performance/volumes`
+  - `arc` (base Arc status)
+- New endpoints to add for full scoped MVP:
+  - `arc/summary`
+  - `arc/machines`
+  - `arc/machines/{machineName}`
+  - `updates/runs/{runId}`
+  - `events/summary`
+  - `performance/hotspots`
+
+### Immediate build-order checklist (controller methods + MCP registry)
+
+Use this sequence as the implementation runbook.
+
+#### Step 1 - Add controller endpoints in `OpsExtendedApiController`
+
+File: `Controllers/OpsExtendedApiController.cs`
+
+Add the following methods and routes:
+
+1. `GetArcSummary(string name)`
+  - Route: `GET clusters/{name}/arc/summary`
+  - Source: snapshot-first (`SnapshotObjectAsync`) with machine-count enrichment
+2. `GetArcMachines(string name, int limit = DefaultItems)`
+  - Route: `GET clusters/{name}/arc/machines`
+  - Source: live ARM-backed list with bounded envelope
+3. `GetArcMachine(string name, string machineName)`
+  - Route: `GET clusters/{name}/arc/machines/{machineName}`
+  - Source: filtered result over `GetArcMachines`
+4. `GetUpdateRun(string name, string runId)`
+  - Route: `GET clusters/{name}/updates/runs/{runId}`
+  - Source: live `GetSolutionUpdateRunsAsync`, then match on id
+5. `GetEventSummary(string name, int hours = 24, string level = "Errors", int maxGroups = 20)`
+  - Route: `GET clusters/{name}/events/summary`
+  - Source: live events + in-controller aggregation
+6. `GetPerformanceHotspots(string name, string timeFrame = "MostRecent", int top = 10)`
+  - Route: `GET clusters/{name}/performance/hotspots`
+  - Source: combine `GetNodePerformanceAsync`, `GetVmPerformanceAsync`, `GetVolumePerfAsync`
+
+Implementation notes:
+
+- Reuse `LiveCallAsync`, `ToEnvelope`, `ClampLimit`, `PerfTimeFrames`, and existing validation patterns.
+- For `events/summary`, validate `level` with the existing `EventLevels` set.
+- Keep response envelopes aligned with existing extended-ops shapes (`cluster`, `collectedAt`, `isLive`, `isStale`).
+
+#### Step 2 - Add/extend DTO records for new responses
+
+File: `Controllers/OpsExtendedApiController.cs` (same file, near other response records)
+
+Add response records used by the six methods above:
+
+1. `ArcSummaryResponse`
+2. `ArcSummaryCounts`
+3. `ArcBridgeState`
+4. `ArcMachineListItem` (if existing model shape is too broad)
+5. `UpdateRunDetailResponse`
+6. `EventSummaryResponse`
+7. `EventSummaryGroup`
+8. `PerformanceHotspotsResponse`
+9. `NodeHotspotRow`
+10. `VmHotspotRow`
+11. `VolumeHotspotRow`
+
+Guideline: prefer thin API-specific DTOs over returning full internal models when they carry extra fields the agent does not need.
+
+#### Step 3 - Register MCP read tools in `McpToolRegistry`
+
+File: `Services/Mcp/McpToolRegistry.cs`
+
+In `BuildTools()` under the `Updates / Arc / security` and `Fleet / cluster` sections, add:
+
+1. `Read("get_arc_summary", ... inv => inv.Ext.GetArcSummary(inv.Cluster))`
+2. `Read("list_arc_machines", ... inv => inv.Ext.GetArcMachines(inv.Cluster, inv.Limit))`
+3. `Read("get_arc_machine", ... inv => inv.Ext.GetArcMachine(inv.Cluster, inv.Esc("machineName")))`
+4. `Read("get_update_run", ... inv => inv.Ext.GetUpdateRun(inv.Cluster, inv.Esc("runId")))`
+5. `Read("get_cluster_event_summary", ... inv => inv.Ext.GetEventSummary(inv.Cluster, inv.GetInt("hours") ?? 24, inv.GetString("level") ?? "Errors", inv.GetInt("maxGroups") ?? 20))`
+6. `Read("get_performance_hotspots", ... inv => inv.Ext.GetPerformanceHotspots(inv.Cluster, inv.GetString("timeFrame") ?? "MostRecent", inv.GetInt("top") ?? 10))`
+
+Add arg constants (near existing arg constants):
+
+1. `MachineArg = new("machineName", "string", "Exact Arc machine name.", true)`
+2. `RunIdArg = new("runId", "string", "Solution update run id.", true)`
+3. `HoursArg = new("hours", "integer", "Look-back window in hours (1-2160, default 24).")`
+4. `MaxGroupsArg = new("maxGroups", "integer", "Maximum summary groups (1-100, default 20).")`
+5. `TopArg = new("top", "integer", "Maximum hotspot rows per category (1-50, default 10).")`
+
+#### Step 4 - Map new tools into MCP groups and policies
+
+File: `Services/Mcp/McpToolRegistry.cs`
+
+In `ApplyGroups()` add tool names to existing groups:
+
+1. `get_arc_summary` and `list_arc_machines` and `get_arc_machine` -> `security` (or `updates` if preferred, but keep consistent)
+2. `get_update_run` -> `updates`
+3. `get_cluster_event_summary` -> `events`
+4. `get_performance_hotspots` -> `performance`
+
+In `ApplyPolicies()` set tier defaults:
+
+1. `get_arc_summary` -> `Live` if composed from live pieces, else `Snapshot`
+2. `list_arc_machines` and `get_arc_machine` -> `Live`
+3. `get_update_run` -> `Live`
+4. `get_cluster_event_summary` -> `Live`
+5. `get_performance_hotspots` -> `Expensive`
+
+If `get_performance_hotspots` composes three live calls, also set:
+
+1. `CacheSeconds = 120`
+2. `TimeoutSeconds = 60`
+
+#### Step 5 - Update MCP/API integration tests
+
+Files:
+
+1. `Tests/IntegrationTests/McpToolsTests.cs`
+2. `Tests/IntegrationTests/McpProfilesTests.cs`
+3. `Tests/IntegrationTests/McpGovernanceTests.cs`
+
+Required edits:
+
+1. Add new tool names to `RequiredTools` in `McpToolsTests`.
+2. Add `tools/call` happy-path tests for each new read tool.
+3. Add profile visibility assertions so tools appear only in expected groups/profiles.
+4. Add governance assertions for `get_performance_hotspots` cost tier and cache behavior.
+
+Recommended extra test file:
+
+1. `Tests/IntegrationTests/OpsExtendedFocusedMvpTests.cs`
+  - endpoint-level tests for each new route (`200`, `400`, `404`, and bounded-limit behavior)
+
+#### Step 6 - Wire API doc to final implemented names
+
+File: `docs/API.md`
+
+After implementation, align this section with exact final method and payload names.
+Do not change tool names once published unless absolutely required.
+
+#### Step 7 - Build and test gate
+
+Run after each step-set:
+
+1. `dotnet build AzureLocal.ClusterTool.Web.csproj`
+2. `dotnet test Tests/AzureLocal.ClusterTool.Web.Tests.csproj --configuration Debug`
+
+Release criteria for this scoped MVP (+ remote log extension):
+
+1. All eight scoped endpoints implemented and documented.
+2. All eight scoped MCP tools visible in `tools/list` for the intended profiles.
+3. Governance tiers/groups assigned for every new tool.
+4. Integration tests passing.
 
 ---
 
@@ -1300,7 +1831,7 @@ Copilot, Copilot Studio and other agents. It is a thin layer over the Ops and Ma
 RBAC role, per-resource locks, state checks and audit logging all still apply. Authenticate with
 `Authorization: Bearer <api-key>` (the `ApiKey <key>` scheme also works).
 
-- **Tools:** 80 - reads (cached and live), maintenance windows, and confirm-gated actions. Action tools are hidden
+- **Tools:** 87 - reads (cached and live), maintenance windows, and confirm-gated actions. Action tools are hidden
   from read-level keys, need `confirm=true`, and should be set to **Ask** in the agent platform (`confirm` is a
   parameter the model fills in itself, not a human approval).
 - **Errors:** tool failures return `isError: true`, and protocol errors a JSON-RPC `error`, always on HTTP `200`
@@ -1314,10 +1845,10 @@ outside the profile is neither listed nor callable (a call is answered exactly l
 
 | Profile | Groups | Tools |
 |---|---|---|
-| `triage` | fleet, events, nodes, roles, vms | 30 (read only) |
-| `diagnostics` | triage + performance, storage, network, updates, security, maintenance | 60 (read only) |
-| `operator` | triage + maintenance + safe actions (`start_vm`, `start_role`, `resume_node`, `start_cluster_resource`) | 37 |
-| `all` (aliases `admin`, `full`) | everything | 80 |
+| `triage` | fleet, events, nodes, roles, vms | 32 (read only) |
+| `diagnostics` | triage + performance, storage, network, updates, security, maintenance | 67 (read only) |
+| `operator` | triage + maintenance + safe actions (`start_vm`, `start_role`, `resume_node`, `start_cluster_resource`) | 39 |
+| `all` (aliases `admin`, `full`) | everything | 87 |
 
 Groups: `fleet`, `events`, `audit`, `nodes`, `roles`, `vms`, `performance`, `storage`, `network`, `updates`,
 `security`, `maintenance`, `actions-safe`, `actions-disruptive`, `actions-admin`.
