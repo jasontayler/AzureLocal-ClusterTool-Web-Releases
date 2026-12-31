@@ -1534,10 +1534,15 @@ mapping is denied; the global SPN, OBO and the read identity are never used as
 a fallback. Setting the mode back to `Off` restores the previous behaviour
 immediately.
 
-> **Strict mode limitations:** live Kubernetes data on the AKS pages (pods,
-> nodes, workload actions) is unavailable because it still depends on the global
-> SPN. AKS inventory from Azure is unaffected. SIEM and alert-sender credentials
-> are configured separately and are not part of this feature.
+> **Strict mode and AKS:** live Kubernetes data on the AKS pages (pods, nodes,
+> workloads, logs, Flux status) and workload actions use the same profiles.
+> Queries, including fetching the kubeconfig, use the subscription's **read**
+> profile; workload changes (restart, scale, roll back, delete pod, Flux sync)
+> use its **action** profile. Each identity gets its own Kubernetes token,
+> cached per cluster, so two subscriptions that both have a cluster named
+> `aks1` never share one. Direct control-plane access (`listUserKubeconfig`) is
+> not used in Strict; only Arc cluster connect is. SIEM and alert-sender
+> credentials are configured separately and are not part of this feature.
 
 **Before Strict can be enabled:** `Admin > Azure Identities` shows a readiness
 table listing every subscription your enabled clusters depend on (the cluster
@@ -1550,7 +1555,16 @@ and reason) so a missing mapping or a wrong secret is visible even where a page
 hides the error. The mode is re-read from the database every few seconds, so
 both IIS app pools follow a change without a recycle.
 
-#### Permissions to grant each identity (preview guidance - not yet validated)
+#### Permissions to grant each identity
+
+**Ready-made roles:** `docs/azure-roles/` contains two custom roles that cover
+Azure Local and AKS, including live Kubernetes access: **ALM Reader** for the
+read profile and **ALM Operator** for the (optional) action profile, plus an
+optional **ALM Insights Reader**. `scripts/Install-AlmAzureRoles.ps1` creates
+them in your subscriptions (use `-WhatIf` first). Operation names are checked
+against the Azure provider catalog; the role files are v2 and have not yet been
+exercised against a real cluster in Strict mode, so confirm them in your own
+environment. The table below lists built-in-role alternatives and the reasoning.
 
 Grant each service principal permissions **only on its own subscription** (or
 the resource groups holding the clusters). This is a starting point taken from
@@ -1571,8 +1585,10 @@ The action identity does not need Reader. A subscription with no action profile
 denies every write operation, which is the safest default for a read-only test.
 Not covered by these identities: cluster/host access (WinRM, uses the gMSA or
 Key Vault credential), SIEM and alert senders, and Key Vault. Live AKS
-Kubernetes access (and its Azure RBAC data actions) is unavailable in Strict
-mode, so no Kubernetes roles are needed for it yet.
+Kubernetes access is authorized by Azure RBAC data actions on the connected
+cluster: the read identity needs the Kubernetes read data actions and the
+kubeconfig action in **ALM Reader**, and the action identity needs **ALM
+Operator** for workload changes. There is no separate per-workload identity.
 
 ### Update Check
 

@@ -3,6 +3,14 @@
 This file is the source for published GitHub Release bodies.
 Each release body is generated from exactly one matching section (latest-only, non-cumulative).
 
+## v1.1.1-preview - 2026-12-31
+
+### Highlights
+- Live AKS Kubernetes data now works when Identity Routing is Strict. Pods, nodes, workloads, volumes, logs, describe views and Flux status use the subscription's read identity; workload changes (restart, scale, roll back, delete pod, Flux sync) use its action identity. Each identity has its own Kubernetes token per cluster, so subscriptions that contain clusters with the same name never share a token. This has been tested with automated tests only and still needs a trial against a real AKS Arc cluster in Strict mode.
+- Added ready-made custom Azure roles in docs/azure-roles: ALM Reader (read identity, Azure Local, Arc, AKS and live read-only Kubernetes), ALM Operator (optional action identity) and ALM Insights Reader, with scripts/Install-AlmAzureRoles.ps1 to create them (supports -WhatIf; it never assigns roles). Operation names were checked against Azure's provider catalog; the roles have not yet been exercised end to end on real service principals.
+- Direct control-plane kubeconfig access is not used in Strict mode; AKS live data uses Arc cluster connect only.
+- Getting a Kubernetes credential for a workload action no longer lists every namespace and pod first.
+
 ## v1.1.0-preview - 2026-12-31
 
 ### Highlights
